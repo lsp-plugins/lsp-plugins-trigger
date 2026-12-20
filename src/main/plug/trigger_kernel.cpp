@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2025 Linux Studio Plugins Project <https://lsp-plug.in/>
- *           (C) 2025 Vladimir Sadovnikov <sadko4u@gmail.com>
+ * Copyright (C) 2026 Linux Studio Plugins Project <https://lsp-plug.in/>
+ *           (C) 2026 Vladimir Sadovnikov <sadko4u@gmail.com>
  *
  * This file is part of lsp-plugins-trigger
  * Created on: 31 июл. 2021 г.
@@ -478,31 +478,7 @@ namespace lsp
 
         void trigger_kernel::update_settings()
         {
-            // Process file load requests
-            for (size_t i=0; i<nFiles; ++i)
-            {
-                // Get descriptor
-                afile_t *af             = &vFiles[i];
-                if (af->pFile == NULL)
-                    continue;
-
-                // Get path
-                plug::path_t *path = af->pFile->buffer<plug::path_t>();
-                if ((path == NULL) || (!path->pending()))
-                    continue;
-
-                // Check task state
-                if (af->pLoader->idle())
-                {
-                    // Try to submit task
-                    if (pExecutor->submit(af->pLoader))
-                    {
-                        af->nStatus     = STATUS_LOADING;
-                        lsp_trace("successfully submitted task");
-                        path->accept();
-                    }
-                }
-            }
+            process_offline_tasks();
 
             // Update note and octave
             lsp_trace("Initializing samples...");
@@ -860,17 +836,19 @@ namespace lsp
                 vChannels[j].stop();
         }
 
-        void trigger_kernel::process_file_load_requests()
+        size_t trigger_kernel::process_file_load_requests()
         {
+            size_t changes      = 0;
+
             for (size_t i=0; i<nFiles; ++i)
             {
                 // Get descriptor
-                afile_t *af             = &vFiles[i];
+                afile_t * const af          = &vFiles[i];
                 if (af->pFile == NULL)
                     continue;
 
                 // Get path
-                plug::path_t *path = af->pFile->buffer<plug::path_t>();
+                plug::path_t * const path   = af->pFile->buffer<plug::path_t>();
                 if (path == NULL)
                     continue;
 
@@ -884,9 +862,11 @@ namespace lsp
                         af->nStatus     = STATUS_LOADING;
                         lsp_trace("successfully submitted loader task");
                         path->accept();
+                        ++changes;
                     }
                 }
-                else if ((path->accepted()) && (af->pLoader->completed()))
+
+                if ((path->accepted()) && (af->pLoader->completed()))
                 {
                     // Commit the result
                     af->nStatus     = af->pLoader->code();
@@ -899,16 +879,21 @@ namespace lsp
                     // Now we can surely commit changes and reset task state
                     path->commit();
                     af->pLoader->reset();
+                    ++changes;
                 }
             }
+
+            return changes;
         }
 
-        void trigger_kernel::process_file_render_requests()
+        size_t trigger_kernel::process_file_render_requests()
         {
+            size_t changes = 0;
+
             for (size_t i=0; i<nFiles; ++i)
             {
                 // Get descriptor
-                afile_t *af         = &vFiles[i];
+                afile_t * const af      = &vFiles[i];
                 if (af->pFile == NULL)
                     continue;
 
@@ -931,9 +916,11 @@ namespace lsp
                         // Try to submit task
                         af->nUpdateResp     = af->nUpdateReq;
                         lsp_trace("successfully submitted renderer task");
+                        ++changes;
                     }
                 }
-                else if (af->pRenderer->completed())
+
+                if (af->pRenderer->completed())
                 {
                     // Commit changes if there is no more pending tasks
                     if (af->nUpdateReq == af->nUpdateResp)
@@ -948,14 +935,22 @@ namespace lsp
 
                     af->pRenderer->reset();
                     af->bSync           = true;
+                    ++changes;
                 }
             }
+
+            return changes;
         }
 
-        void trigger_kernel::process_gc_tasks()
+        size_t trigger_kernel::process_gc_tasks()
         {
+            size_t changes      = 0;
+
             if (sGCTask.completed())
+            {
                 sGCTask.reset();
+                ++changes;
+            }
 
             if (sGCTask.idle())
             {
@@ -968,8 +963,13 @@ namespace lsp
                 }
 
                 if (pGCList != NULL)
-                    pExecutor->submit(&sGCTask);
+                {
+                    if (pExecutor->submit(&sGCTask))
+                        ++changes;
+                }
             }
+
+            return changes;
         }
 
         void trigger_kernel::reorder_samples()
@@ -1095,11 +1095,22 @@ namespace lsp
             }
         }
 
+        void trigger_kernel::process_offline_tasks()
+        {
+            size_t changes;
+
+            do
+            {
+                changes     = 0;
+                changes    += process_file_load_requests();
+                changes    += process_file_render_requests();
+                changes    += process_gc_tasks();
+            } while (changes > 0);
+        }
+
         void trigger_kernel::process(float **outs, const float **ins, size_t samples)
         {
-            process_file_load_requests();
-            process_file_render_requests();
-            process_gc_tasks();
+            process_offline_tasks();
             reorder_samples();
             process_listen_events();
             play_samples(outs, ins, samples);
